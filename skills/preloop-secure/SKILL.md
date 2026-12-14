@@ -1,6 +1,6 @@
 ---
 name: preloop-secure
-description: 'Audit and harden GitHub Actions CI security on preloop — dangerous triggers and pwn requests, script/template injection, secret scoping and bindings, artifact and cache poisoning, action pinning and actions.lock, OIDC trust, workflow-command abuse, runner hijack. Use when the user asks to secure CI, review workflow security, fix zizmor findings, lock down secrets, set fork or deny policies, or harden a preloop organization. Triggers: "secure my CI", "audit workflows", "zizmor findings", "pull_request_target", "secret bindings", "actions.lock", "cache poisoning", "harden preloop".'
+description: 'Audit and harden GitHub Actions CI security on preloop — long-lived tokens and PATs, dangerous triggers and pwn requests, script/template injection, secret scoping and bindings, signing keys, artifact and cache poisoning, action pinning and actions.lock, OIDC trust, workflow-command abuse, runner hijack. Use when the user asks to secure CI, review workflow security, audit PATs or GitHub tokens, fix zizmor findings, lock down secrets, set fork or deny policies, or harden a preloop organization. Triggers: "secure my CI", "audit workflows", "audit my PATs", "GitHub token audit", "zizmor findings", "pull_request_target", "secret bindings", "actions.lock", "cache poisoning", "signing keys in CI", "harden preloop".'
 ---
 
 # preloop-secure
@@ -36,6 +36,14 @@ taxonomy (`docs.zizmor.sh/audits`). Every rule below maps to one of those two.
 - **A masked value is only masked if the platform knows it.** Secrets fetched at
   runtime need `::add-mask::` before they touch the log; preloop masking covers
   raw, base64, hex and percent-encoded forms, but nothing it was never told.
+- **Never print a credential.** List secrets, tokens and keys by name, scope,
+  owner and last use. Never echo, log or copy a value; an audit that leaks
+  what it inventories is a new finding.
+- **Revoking a credential can delete keys made with it.** Revoking an OAuth
+  app's authorization (the `gh` CLI included) or a PAT deletes the SSH and
+  deploy keys created through it. Recreate any key still needed in the web UI
+  before revoking, and ask the user before revoking anything a consumer still
+  depends on.
 - **Report evidence, not vibes.** For every finding: the file, the line, the
   trigger that makes it reachable, and whether a base-branch clone of the repo
   is affected (a vulnerable `pull_request_target` in a non-default branch runs
@@ -45,6 +53,33 @@ taxonomy (`docs.zizmor.sh/audits`). Every rule below maps to one of those two.
 
 Run the categories in order — each finding feeds the next (a dangerous trigger
 makes every downstream injection reachable).
+
+### 0. Credentials and tokens
+
+A stolen long-lived token is how most of these attacks start: a token that can
+push a branch can add a workflow, and that workflow gets the secrets.
+
+- Inventory every PAT (classic and fine-grained), OAuth and GitHub App
+  authorization, deploy key, and App private key held as a secret. Flag no
+  expiry, broad scopes (`repo`, `workflow`, `admin:*`), `workflows` write on
+  fine-grained tokens, and tokens with no identifiable consumer.
+- The `gh` CLI's OAuth token (`gho_…`) is not listed under PATs and does not
+  expire unless the login is `gh auth login --expiring`. Set
+  `gh config set expiring_credentials enabled` so future logins expire too.
+- Hunt stray copies: shell rc and secrets files, `~/.git-credentials`, git
+  remote URLs with an embedded token, `~/.docker/config.json`, `.npmrc`,
+  `hosts.yml` on servers, and old agent session logs. A server should never
+  hold a person's token.
+- Bot accounts with PATs: the usual reason is that pushes made with
+  `GITHUB_TOKEN` don't trigger workflows. A GitHub App installation token
+  (`actions/create-github-app-token`, scoped to the repos it needs) triggers
+  them, expires in an hour, and can't roam the org. Its private key is itself
+  long-lived: keep it in an environment secret, not a repository secret.
+- GitHub Packages registries (npm, Maven/Gradle, NuGet, RubyGems) accept only
+  classic PATs, and npm needs one even for public packages. Inside Actions use
+  `GITHUB_TOKEN` and grant the repo access in the package's settings ("Manage
+  Actions access"); outside Actions keep the PAT `read:packages` with a short
+  expiry.
 
 ### 1. Triggers and trust boundary
 
@@ -63,6 +98,14 @@ makes every downstream injection reachable).
 - Label/approval/`if:` gates: flag `github.event.pull_request.head.ref`
   checkouts behind them (see non-negotiables). `head.sha` or a reviewed merge
   SHA is the only safe ref.
+- Any branch can add a workflow. With push access (a stolen token is enough),
+  a new `on: push` workflow on a throwaway branch reads every repository and
+  organization secret. A job's `environment:` does not gate repository-level
+  secrets; only environment secrets with deployment-branch rules and required
+  reviewers do. On preloop, a push-style run on an unprotected, non-default
+  branch whose workflow (or any local reusable workflow it calls) differs from
+  the default branch's copy is downgraded to untrusted: no secrets, no OIDC,
+  read-only `GITHUB_TOKEN`, with the withheld reason recorded on the run.
 
 ### 2. Script and template injection
 
@@ -77,6 +120,11 @@ makes every downstream injection reachable).
   do not enable `ACTIONS_ALLOW_UNSECURE_COMMANDS`.
 - Deprecated commands: `set-env`, `add-path`, `set-output`, `save-state` — the
   env-file equivalents (`$GITHUB_ENV`, `$GITHUB_OUTPUT`) are the safe path.
+- The env files are only safe with trusted values. Writing an untrusted value
+  to `$GITHUB_ENV` or `$GITHUB_PATH` (a branch name, PR title, artifact
+  contents) lets a newline inject `LD_PRELOAD`, `NODE_OPTIONS`, `BASH_ENV` or a
+  `PATH` entry for every later step. Validate first, or use a random heredoc
+  delimiter for multiline values.
 
 ### 3. Secrets
 
@@ -97,6 +145,13 @@ makes every downstream injection reachable).
   unrestricted — every production secret should carry at least one.
 - Production environment secrets: environment approvals are human-only on
   preloop, so gating deploy secrets on `env + branch + job` is enforceable.
+- Signing and release keys (code-signing PEMs, GPG keys, release App keys,
+  publish tokens) are the highest-value secrets. A key stored as a repository
+  secret is readable by any branch workflow. Keep signing in a KMS or HSM key
+  the job can use but never export, reached through OIDC bound to a release
+  environment, or go keyless (Sigstore `cosign` and build attestations). Treat
+  a key that was ever a repository secret as exposed: rotate rather than
+  import it.
 - Audit for literals: `grep -rIEn '(SECRET|TOKEN|KEY|PASSWORD)[^:]*:' .github/`
   plus `git log -p .github/workflows` — values committed then "deleted" still
   leak; they need rotation, not removal.
@@ -107,6 +162,14 @@ makes every downstream injection reachable).
 - Enforce with `.github/workflows/actions.lock` — on preloop the lock records
   the resolved SHAs, and a workflow whose actions drift from it loses its
   OIDC token.
+- A top-level SHA pin does not pin what the action pulls in. The lockfile
+  expands composite actions' own `uses:`, but not a reusable workflow's
+  actions, `docker://` images, local action contents, or `${{ }}`-computed
+  refs. Pin images by digest and review those references on their own.
+- Package installs must use the lockfile: `npm ci`, `pnpm install
+  --frozen-lockfile`, `yarn install --immutable`, `cargo --locked`,
+  `pip install --require-hashes`, `uv sync --locked`. A floating install in a
+  job with secrets runs whatever the registry serves that day.
 - Typosquatting/unclaimed namespaces, composite actions running arbitrary
   shell, JavaScript actions with attacker-reachable inputs, Docker actions
   pulling mutable images — each is a distinct finding class (zizmor:
@@ -122,6 +185,19 @@ makes every downstream injection reachable).
   shadow base. A workflow that writes cache from PR content on a base-branch
   ref is the classic poison — find `actions/cache` save steps reachable from
   `pull_request_target` + PR checkout.
+- Caches feeding release jobs: a cache a lower-trust workflow can write and a
+  release or deploy job restores is a path into signed output. Release jobs
+  should not restore shared caches, or only restore keys written by trusted
+  refs.
+- `actions/checkout` persists credentials by default
+  (`persist-credentials: true`) so later steps can push. Every later step,
+  third-party actions included, can read that token. Since checkout v6 it
+  lives under `$RUNNER_TEMP` rather than `.git/config`, so a `.git` upload no
+  longer leaks it, but it is still readable for the rest of the job. Set
+  `persist-credentials: false` unless a later step really pushes or fetches,
+  and give that step its own scoped token.
+- Never upload the workspace or `.git` as an artifact: older checkouts and
+  tools write credentials into it.
 - Artifacts are mutable across runs: anything downloaded from another run
   (dawidd6/action-download-artifact, `gh run download`, `gh api`
   artifacts_url, `listWorkflowRunArtifacts`) must be validated — checksum,
@@ -142,6 +218,9 @@ makes every downstream injection reachable).
 
 - Default `permissions:` should be `permissions: {}` or `contents: read` at the
   top level; grant write only per-job where needed.
+- A workflow without `permissions:` inherits the repository default. Orgs and
+  repositories created before February 2023 still default `GITHUB_TOKEN` to
+  read/write unless someone changed the setting; check it rather than assume.
 - `token_permissions_ceiling` (organization policy) caps what any workflow
   can request — `GET /api/v1/policies/token-ceiling` to read the effective
   ceiling. Not configured = no cap; the workflow's YAML is all that binds it.
