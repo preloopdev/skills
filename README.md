@@ -6,7 +6,7 @@ isolated microVM, with a pause-and-retry debug loop for agents.
 | Skill | What it teaches |
 |---|---|
 | `preloop` | Sign in to the hosted platform, submit and plan runs, inspect paused failed jobs, sync fixes into the live VM and retry from the failed step, manage secrets, and when a dirty retry is not a clean verdict. |
-| `preloop-secure` | Audit and harden workflow security — dangerous triggers and pwn requests, template injection, secret bindings, artifact/cache poisoning, action pinning with `actions.lock`, OIDC trust, runner hijack — and apply the preloop control that closes each finding. |
+| `preloop-secure` | Audit and harden workflow security — long-lived tokens and PATs, dangerous triggers and pwn requests, template injection, secret bindings, signing keys, artifact/cache poisoning, action pinning with `actions.lock`, OIDC trust, runner hijack — and apply the preloop control that closes each finding. |
 | `preloop-optimize` | Measure and reduce CI cost — path filters and concurrency, tool-native cache protocols on the shared CAS, observed-input step reuse, affected-test selection, flake triage, DAG and matrix sizing — and prove the savings on the next run. |
 
 ## Install
